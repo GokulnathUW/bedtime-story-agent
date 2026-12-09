@@ -1,67 +1,46 @@
-from typing import Literal
+"""State for the complete bedtime-story graph."""
 
-from pydantic import BaseModel, Field
+from typing import Annotated, Literal, TypedDict
 
-Rating = Literal["good", "borderline", "bad"]
-
-
-class RequestSafetyResult(BaseModel):
-    appropriate: bool
-    reason: str
+RevisionSource = Literal["judge", "user"]
+StoryFormat = Literal["complete", "interactive"]
+ResumeKind = Literal["choice", "revision"]
 
 
-def dimensions_pass(*ratings: Rating) -> bool:
-    """Pass when no dimension is bad (borderline is OK)."""
-    return all(r != "bad" for r in ratings)
+def merge_dicts(left: dict | None, right: dict | None) -> dict:
+    """Combine partial dict updates from nodes that run in parallel."""
+    merged = dict(left or {})
+    merged.update(right or {})
+    return merged
 
 
-class PlotReasoning(BaseModel):
-    relevance: str
-    structure: str
+class StoryState(TypedDict, total=False):
+    """Fields carried through planning, review, and user revision."""
 
-
-class PlotScores(BaseModel):
-    relevance: Rating
-    structure: Rating
-
-
-class PlotJudgeResult(BaseModel):
-    reasoning: PlotReasoning
-    scores: PlotScores
-    feedback: str
-
-    def passed(self) -> bool:
-        return dimensions_pass(self.scores.relevance, self.scores.structure)
-
-
-class StoryReasoning(BaseModel):
-    age_appropriate: str
-    engagement: str
-
-
-class StoryScores(BaseModel):
-    age_appropriate: Rating
-    engagement: Rating
-
-
-class StoryJudgeResult(BaseModel):
-    reasoning: StoryReasoning
-    scores: StoryScores
-    feedback: str
-
-    def passed(self) -> bool:
-        return dimensions_pass(self.scores.age_appropriate, self.scores.engagement)
-
-
-class StoryState(BaseModel):
-    request: str
-    request_appropriate: bool = False
-    request_safety_reason: str | None = None
-    plot: str | None = None
-    plot_feedback: str | None = None
-    plot_passed: bool = False
-    plot_revisions: int = Field(default=0, ge=0)
-    story: str | None = None
-    story_feedback: str | None = None
-    story_passed: bool = False
-    story_revisions: int = Field(default=0, ge=0)
+    prompt: str
+    age: int
+    theme: str
+    personalization: dict[str, str]
+    title: str
+    plot: str
+    story: str
+    evaluations: Annotated[dict[str, int], merge_dicts]
+    judge_issues: Annotated[dict[str, list[str]], merge_dicts]
+    judge_suggestions: Annotated[dict[str, list[str]], merge_dicts]
+    revision_suggestion: str
+    revision_source: RevisionSource
+    judge_revision_count: int
+    ready_for_user: bool
+    user_request: str
+    # Text before the change point. Empty when the whole story may change.
+    story_prefix: str
+    format: StoryFormat
+    segment: str
+    question: str
+    choices: list[str]
+    is_complete: bool
+    part_count: int
+    # Index in story where the current segment begins.
+    segment_start: int
+    selected_choice: str
+    resume_kind: ResumeKind

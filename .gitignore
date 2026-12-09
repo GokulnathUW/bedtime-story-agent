@@ -13,5 +13,17 @@ dist/
 *.egg-info/
 .coverage
 htmlcov/
+.DS_Store
+
+# Graph checkpoints
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Documentation
 PLANNING.md
 AGENT.md
+
+# Archives
+archives/

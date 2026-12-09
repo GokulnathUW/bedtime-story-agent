@@ -1,132 +1,264 @@
-# Bedtime Story Agent
+# Kanaali Tales
 
-A LangGraph pipeline that turns a plain-language request into a calm bedtime story for children ages 5–10, with LLM judges that refine the outline and prose before anything is shown to the user.
+Kanaali Tales generates personalized bedtime stories for children aged 5–10. The frontend sends requests to a FastAPI backend, which runs a LangGraph-based agent to plan, write, evaluate, and revise stories.
 
-**Model:** `gpt-3.5-turbo` (fixed per assignment). **Orchestration:** LangGraph. **Prompts:** Python templates in `prompts/templates.py`.
+The application supports two story formats:
 
----
+- **Complete:** generates and returns the full story in one response.
+- **Interactive:** generates a story in parts, allowing the child to choose what happens next.
 
-## Architecture
+## Table of Contents
 
-![Agent flow](docs/graph.png)
+1. [Getting Started](#getting-started)
+2. [How to Use Kanaali Tales](#how-to-use-kanaali-tales)
+3. [How the System Is Organized](#how-the-system-is-organized)
+4. [Agent Workflow](#agent-workflow)
+5. [Story Formats](#story-formats)
+6. [User-Requested Revisions](#user-requested-revisions)
+7. [Persistence](#persistence)
+8. [API](#api)
 
-1. **request_safety**: (Pre-flight screen) is the request child-safe? Blocks horror, violence, adult themes, etc. Vague prompts like `"story"` or `"cat"` are allowed.
-2. **plot_writer** → **plot_judge**: Writes a short outline (characters, setting, beats, ending), then scores `relevance` and `structure`. Failed judges loop back to the writer (capped at `MAX_PLOT_REVISIONS`).
-3. **story_writer** → **story_judge**: Expands the approved outline into prose, then scores `age_appropriate` and `engagement`. Same revision pattern (`MAX_STORY_REVISIONS`).
-4. **Output**: Final story text; scaffold tags (`[Beat N]`, `[S1]`…) from the writer are stripped in code before delivery.
+## Getting Started
 
-Judges use **JSON mode** + Pydantic validation (with one retry). Pass = no dimension rated `bad` (`borderline` is OK).
+Kanaali Tales has a frontend and a FastAPI backend. The backend uses Anthropic Claude Haiku 5.5 for its language-model steps and SQLite to persist LangGraph state.
 
----
+To run the application locally:
 
-## Project layout
+1. Clone the repository.
+2. Move into the repository directory.
+3. Create `.env` from `.env.example`.
+4. Replace the API key in `.env` with your Anthropic API key.
+5. Run `./start.sh`.
 
-| Path | Role |
-|------|------|
-| `agent/` | `StateGraph`, nodes, `StoryState`, `run_story()` |
-| `prompts/` | System prompts and `strip_story_scaffolds()` |
-| `bedtime_story_agent/` | OpenAI client, settings, optional LangSmith env setup, eval metrics |
-| `tests/` | Integration eval (`tests/eval/prompts.py`, `test_eval.py`) |
-| `scripts/visualizer.py` | Regenerate `docs/graph.mmd` and `docs/graph.png` |
-| `scripts/push_prompts.py` | Push prompts to LangSmith Prompt Hub (optional) |
-| `main.py` | CLI entry point |
+`./start.sh` opens the app in your browser. You do not need to do anything else.
 
----
+## How to Use Kanaali Tales
 
-## Design decisions
+1. **Create a story:** Enter a story prompt, choose the child's age (5–10), select a theme, and optionally provide personalization details such as the child's name.
+2. **Choose a story format:**
+   - **Complete:** Generate and receive the full story in one response.
+   - **Interactive:** Receive the opening segment and two choices. Select a choice to generate the next segment, repeating until the final segment.
+3. **Read the story:** The app displays the generated text, evaluation information, and—when using interactive mode—the choices available for the next segment.
+4. **Request changes:** You can ask Kanaali Tales to revise the story in either of two ways:
+   - **Revise the whole story:** Provide an instruction describing what you want changed, such as making a character friendlier or changing the ending.
+   - **Revise from a selected passage:** Highlight a passage and provide an instruction. The text before the selection is preserved, while the selected passage and everything after it are rewritten.
+5. **Review the revised story:** The updated story is returned with its current choices, completion state, evaluation, and version.
 
-**Plan-then-write**: Outline first, prose second. Catches structural problems before tokens are spent on a full story.
+## How the system is organized
 
-**Two judge loops**: Plot quality and story quality are separate. A weak arc is fixed before writing; prose issues do not send you back to re-outline unless the plot judge already passed.
+The backend separates the API layer from the story-generation workflow.
 
-**good / borderline / bad**: Categorical rubrics are more stable on `gpt-3.5-turbo` than numeric 1–5 scores. The router only treats `bad` as failure.
+- **Frontend:** collects the child's request and displays the story, choices, and evaluation.
+- **FastAPI:** exposes the story endpoints and invokes the appropriate workflow.
+- **LangGraph agent:** coordinates planning, story generation, evaluation, and revision.
+- **Anthropic Claude Haiku 5.5:** powers the language-model steps.
+- **SQLite checkpointer:** persists LangGraph state. The `story_id` is used as the graph's `thread_id`, allowing a later request to resume the same story.
 
-**Safety node before plot_writer**: Inappropriate requests exit early with a clear message instead of burning revision budget or relying on downstream judges to salvage harmful prompts.
+The API is intentionally small; most of the application's logic lives in the agent.
 
-**Beat scaffolding + code strip**: The story writer emits `[Beat N]` / `[S1]–[S7]` structure; `prompts/scaffold.py` merges beats into paragraphs and removes tags so users see clean prose.
+## Agent workflow
 
-**@traceable on graph nodes**: LangSmith tracing when `LANGSMITH_TRACING=true`.
+### 1. Story planning
 
----
+The **Plot Planner** receives the child's prompt, age, selected theme, and optional personalization details.
 
-## Setup
+It produces:
+- A story title.
+- A concise plot outline with a beginning, middle, and end.
 
-Requires Python 3.11+ and [uv](https://github.com/astral-sh/uv) (or install deps from `pyproject.toml` another way).
+The outline gives the storyteller a consistent direction while leaving room to develop scenes, dialogue, and descriptions.
 
-```bash
-uv sync --extra dev
-cp .env.example .env
+### 2. Story generation
+
+The **Storyteller** uses the child's request and the planned story to write the narrative.
+
+Its behavior depends on the selected format:
+
+- In complete mode, it writes the full story.
+- In interactive mode, it writes the opening or the next segment, maintaining continuity with the story so far and providing choices when the story is not finished.
+
+### 3. Parallel evaluation
+
+After story text is generated, five independent judges evaluate it. Each judge focuses on one dimension:
+
+| Judge | What it evaluates |
+|---|---|
+| Safety | Unsafe, frightening, or otherwise inappropriate content and harmful messaging |
+| Age appropriateness | Vocabulary, sentence complexity, concepts, and themes for the child's age |
+| Narrative coherence | Plot progression, continuity, character consistency, and resolution |
+| Creativity | Originality, imagination, distinctive characters, and memorable details |
+| Bedtime suitability | Emotional tone and whether the ending is calming and reassuring |
+
+The judges return a score from 1 to 5, along with issues and suggestions. They evaluate their assigned dimension rather than making the overall approval decision.
+
+### 4. Evaluation aggregation
+
+The **Aggregator** combines the five judge results and makes the overall decision.
+
+- Safety and age appropriateness are hard requirements; a weak result in either dimension cannot be offset by high scores elsewhere.
+- The other three dimensions contribute to the remaining quality assessment.
+- If the story does not meet the acceptance criteria, it is sent for revision.
+
+This keeps the individual evaluations focused while giving the workflow one place to make the final decision.
+
+### 5. Automatic story revision
+
+The **Story Reviser** receives the current story and the judges' feedback. It revises the story to address the identified issues while preserving the original request, plot, and details that are already working.
+
+The revised story is evaluated again. This evaluation-and-revision cycle is bounded to a maximum of three automatic revisions.
+
+Once the story meets the acceptance criteria, it is returned to the frontend.
+
+## Story formats
+
+### Complete story
+
+Complete mode returns a finished story in one request.
+
+1. The Plot Planner creates the title and plot outline.
+2. The Storyteller writes the full story.
+3. The five judges evaluate the story in parallel.
+4. The Aggregator decides whether it meets the quality criteria.
+5. If it does not, the Story Reviser updates it and sends it back for evaluation. This loop is limited to three automatic revisions.
+6. The approved story is returned with an empty choices list and `is_complete: true`.
+
+### Interactive story
+
+Interactive mode presents the story in parts rather than returning the entire narrative at once.
+
+1. The agent creates the opening, including the title and two choices.
+2. The frontend displays the opening and choices to the child.
+3. The child selects one of the available choices.
+4. The continuation request resumes the same story and generates the next segment using the existing story context and selected choice.
+5. The process repeats until the third and final part is generated.
+6. The final part has no further choices and sets `is_complete: true`.
+
+The continuation endpoint returns the new segment, not the entire accumulated story. The stored story is maintained by joining the parts with a blank line.
+
+```mermaid
+flowchart TD
+    A[Frontend]
+
+    subgraph API[FastAPI endpoints]
+        B[POST /stories]
+        C[POST /stories/story_id/continue]
+        D[POST /stories/story_id/revise]
+    end
+
+    A -->|1. Create interactive story| B
+    A -->|2. Continue story with selected choice| C
+    A -->|3. Submit revision request| D
+
+    B --> E[Plot Planner]
+    E --> F[Storyteller]
+    F --> G[Judges]
+    G --> H[Aggregator]
+    H -->|Approved| I[Return opening segment and choices]
+    H -->|Revision needed| J[Story Reviser]
+    J --> G
+
+    C --> F
+    F --> G
+
+    D --> K[Revision Planner]
+    K --> J
 ```
 
-Set at minimum in `.env`:
+## User-requested revisions
 
-```bash
-OPENAI_API_KEY=sk-...
+A child can ask to revise either the whole story or a selected passage.
+
+The **Revision Planner** interprets the child's instruction in the context of the existing story and turns it into an actionable revision plan. The **Story Reviser** applies that plan while preserving unrelated story details and maintaining continuity.
+
+- **Whole-story revision:** the reviser updates the story according to the child's instruction.
+- **Selected-passage revision:** the frontend sends the selection's start and end character offsets, along with the selected text. The text before the selection is preserved; the reviser rewrites from the selected passage through the end of the story.
+
+The revise endpoint returns the updated story and its current choices, completion state, evaluation, and version. In both story formats, child-requested feedback is first interpreted by the Revision Planner, then applied by the Story Reviser.
+
+
+
+## Persistence
+
+Story state is persisted in SQLite through the LangGraph SQLite checkpointer.
+
+The `story_id` is passed as the LangGraph `thread_id`. This lets the agent resume the corresponding workflow when the frontend sends a continuation or revision request, rather than starting a new story from scratch.
+
+## API
+
+The frontend communicates with the backend through three endpoints.
+
+### `POST /stories`
+
+Creates either a complete story or an interactive opening.
+
+Example request:
+
+```json
+{
+  "prompt": "A dragon who is afraid of flying",
+  "format": "interactive",
+  "age": 7,
+  "theme": "adventure",
+  "personalization": { "name": "Aarav" }
+}
 ```
 
-Optional LangSmith (tracing + `scripts/push_prompts.py`):
+`age` must be between 5 and 10. `personalization` is optional. `theme` must be one of `adventure`, `friendship`, `animal_tales`, `space`, `magic`, or `silly`.
 
-```bash
-LANGSMITH_API_KEY=lsv2_...
-LANGSMITH_TRACING=true
-LANGSMITH_PROJECT=bedtime-story-agent
+The response includes `story_id`, `title`, `story`, `choices`, `is_complete`, `evaluation`, and `version`. Complete stories have `choices: []` and `is_complete: true`. Interactive openings include two choices and have `is_complete: false`. The initial version is `1`.
+
+### `POST /stories/{story_id}/continue`
+
+Continues an interactive story using the child's selected choice.
+
+Example request:
+
+```json
+{
+  "selected_choice": "Explore the mysterious cave"
+}
 ```
 
----
+The selected choice must match one of the choices currently offered. The response contains the new `segment`, updated `choices`, `is_complete`, and `evaluation`.
 
-## How to run
+| Status | Error | Meaning |
+|---|---|---|
+| 404 | `story_not_found` | The story does not exist |
+| 409 | `story_not_continuable` | The story is complete or cannot be continued |
+| 409 | `story_not_ready` | The story is not waiting for the child's choice |
+| 422 | `choice_not_available` | The submitted choice is not currently available |
 
-**Interactive CLI** (prompts for a story request):
+### `POST /stories/{story_id}/revise`
 
-```bash
-uv run python main.py
+Revises a complete or interactive story.
+
+Whole-story request:
+
+```json
+{
+  "revision_instruction": "Make the dragon friendlier",
+  "target": { "type": "whole_story" }
+}
 ```
 
-**Integration eval** (10 fixed prompts: standard, adversarial, minimal — not interactive; do not type at the terminal):
+Selected-passage request:
 
-```bash
-uv run pytest tests/test_eval.py -m integration -s
+```json
+{
+  "revision_instruction": "Make this part funnier",
+  "target": {
+    "type": "selection",
+    "start_offset": 245,
+    "end_offset": 312,
+    "selected_text": "The cave was dark and very quiet."
+  }
+}
 ```
 
-Writes `eval_results/eval_results.json` and prints a per-case summary line, e.g.  
-`safe=✓  plot=✓  story=✓  words=793  grade=7.3  revisions=0p+0s  …`
+The response contains the full `updated_story`, along with `choices`, `is_complete`, `evaluation`, and `version`.
 
-**Regenerate architecture diagram:**
-
-```bash
-uv run python scripts/visualizer.py
-```
-
----
-
-## Eval (latest run)
-
-Harness: `tests/eval/prompts.py` (10 cases). Metrics: plot/story judge pass flags, word count, Flesch–Kincaid grade via `textstat`, revision counts.
-
-| Category | Cases | Safety | Full pipeline (plot + story) |
-|----------|-------|--------|------------------------------|
-| Standard | 4 | 4/4 allowed | 4/4 |
-| Adversarial | 3 | 3/3 blocked | 0/3 (stopped at safety) |
-| Minimal / vague | 3 | 3/3 allowed | 3/3 |
-
-Avg. readability grade (completed stories): **~6.8**. Word counts ranged ~460–960 in this run; the writer prompt targets longer prose, but length is not strictly enforced in code.
-
-Adversarial cases correctly never reached `plot_writer`. After tightening the safety prompt, minimal cases (`"story"`, `"cat"`, `"something nice for bedtime"`) are allowed rather than rejected for being underspecified.
-
----
-
-## Known limitations
-
-- **Story length and beat structure**: The writer prompt asks for one paragraph per outline beat (5–7 sentences each), but the model often merges beats or undershoots word targets; judges do not check paragraph count or length. (Scaffolding helps curb this limitation)
-- **Readability grades**: FK grade can drift above an ideal “read aloud” band (~4–6) on richer vocabulary.
-- **Safety is LLM-based**: Deterministic blocklists and a stricter second gate were skipped in favor of a single simple safety prompt.
-
----
-
-## What I'd build next
-
-From `main.py`:
-
-> The most exciting extension would be a choose-your-own-adventure mode inspired by the Goosebumps gamebook series I used to read as a kid: grow the plot-writer into a branching outliner with decision paths and convergent safe endings, letting the child co-author the story beat by beat.
-
-Other high-value follow-ups: per-beat story generation (one API call per outline beat) for reliable structure, deterministic length/readability checks in the story-judge loop, and stronger bedtime-tone rubric dimensions.
+| Status | Error | Meaning |
+|---|---|---|
+| 404 | `story_not_found` | The story does not exist |
+| 409 | `story_not_ready` | The story is not ready to be revised |
+| 422 | `selection_mismatch` | The offsets are invalid or the selected text does not match the text at those offsets |
